@@ -1644,19 +1644,46 @@ const fold = c => ((((c + 600) % 1200) + 1200) % 1200) - 600;
 const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 
 let mic = null, micState = "idle";
+let micErr = "";
+const isWin = /Windows/i.test(navigator.userAgent);
+function micErrorText(e) {
+  const n = e?.name || "";
+  if (!navigator.mediaDevices?.getUserMedia || !window.isSecureContext) return "Le micro est bloqué sur cette page. Ouvre le jeu sur deftunk.github.io/pupitre, dans Chrome ou Edge.";
+  if (n === "NotAllowedError" || n === "SecurityError") return "Le navigateur a refusé le micro. Clique sur le cadenas à gauche de l'adresse, autorise le micro, puis recharge la page.";
+  if (n === "NotFoundError" || n === "OverconstrainedError") return isWin
+    ? "Windows ne trouve aucun micro. Ouvre Paramètres › Confidentialité et sécurité › Microphone : active « Accès au microphone » et « Autoriser les applications de bureau à accéder au micro ». Puis dans Paramètres › Son › Entrée, choisis le micro du casque."
+    : "Aucun micro trouvé. Branche le casque, vérifie qu'il est choisi comme entrée dans les réglages du son, puis réessaie.";
+  if (n === "NotReadableError" || n === "AbortError") return "Le micro est déjà utilisé par une autre application (Teams, Discord, Zoom…). Ferme-la, puis réessaie." + (isWin ? " Sur Windows, un casque Bluetooth doit aussi être en mode « Mains libres » pour que son micro marche." : "");
+  return "Le micro n'a pas pu démarrer. Vérifie qu'il est branché et autorisé, puis réessaie.";
+}
+async function openMicStream() {
+  const id = store.get("drm.micId");
+  const tries = [
+    { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
+    true,
+  ];
+  let last = null;
+  for (const base of tries) {
+    const audio = id ? Object.assign(base === true ? {} : { ...base }, { deviceId: { exact: id } }) : base;
+    try { return await navigator.mediaDevices.getUserMedia({ audio }); }
+    catch (e) { last = e; if (e?.name === "NotAllowedError" || e?.name === "SecurityError") break; }
+    if (id) { try { return await navigator.mediaDevices.getUserMedia({ audio: base }); } catch (e) { last = e; } }
+  }
+  throw last;
+}
 async function ensureMic() {
   if (mic) return mic;
-  if (micState === "denied") { showMicToast(); return null; }
   try {
-    if (!navigator.mediaDevices?.getUserMedia) throw 0;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("insecure");
+    const stream = await openMicStream();
     const c = ac(), src = c.createMediaStreamSource(stream), an = c.createAnalyser();
     an.fftSize = 4096; src.connect(an);
     const k = Math.max(1, Math.round(c.sampleRate / 16000));
     mic = { an, buf: new Float32Array(4096), k, sr: c.sampleRate / k, level: 0 };
+    mic.stream = stream;
     $("micLevel").hidden = false;
-    micState = "on";
-  } catch { micState = "denied"; showMicToast(); }
+    micState = "on"; micErr = "";
+  } catch (e) { micState = e?.name === "NotAllowedError" ? "denied" : "error"; micErr = micErrorText(e); showMicToast(); }
   updateButtons();
   return mic;
 }
@@ -1690,10 +1717,18 @@ function smoothed(p) {
 }
 function showMicToast() {
   if (state.mode === "train") { $("micToast").hidden = true; return; }
-  $("micToastText").textContent = state.mode === "step"
-    ? "Ce mode marche aussi à l'oreille : écoutez la note, chantez-la, puis passez à la suivante. Pour être guidée en direct, ouvrez le fichier Do Ré Monstres dans Chrome sur un ordinateur."
-    : "Enregistrez-vous avec le dictaphone du téléphone, puis utilisez « Analyser un enregistrement » : chaque note sera vérifiée. Pour le direct, ouvrez le fichier Do Ré Monstres dans Chrome sur un ordinateur.";
+  $("micToastText").textContent = micErr || "Le micro n'a pas pu démarrer.";
   $("micToast").hidden = false;
+}
+/* Choisir le micro : utile sur ordinateur, quand le casque n'est pas l'entrée par défaut */
+async function micDevices() {
+  try { return (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput"); } catch { return []; }
+}
+async function pickMic(id) {
+  store.set("drm.micId", id || "");
+  if (mic?.stream) mic.stream.getTracks().forEach(t => t.stop());
+  mic = null; micState = "idle";
+  return ensureMic();
 }
 
 /* ════════ Scène ════════ */
@@ -2214,7 +2249,7 @@ $("stepListen").onclick = () => { playRef(tgtOf(notes()[state.stepIdx]), 1.4); }
 $("stepNext").onclick = () => stepGo(firstSungIndex(state.stepIdx + 1, 1));
 $("stepPrev").onclick = () => stepGo(firstSungIndex(state.stepIdx - 1, -1));
 $("autoBtn").onclick = e => { state.auto = !state.auto; e.currentTarget.setAttribute("aria-pressed", state.auto); };
-$("micBtn").onclick = () => ensureMic();
+$("micBtn").onclick = () => { if (!mic) { micState = "idle"; } ensureMic(); };
 document.querySelectorAll("#tolSeg button").forEach(b => b.onclick = () => {
   state.tol = +b.dataset.tol;
   document.querySelectorAll("#tolSeg button").forEach(x => x.setAttribute("aria-pressed", x === b));
@@ -4477,7 +4512,7 @@ function stopMusic() {
 function inMenus() {
   if (document.hidden || cine.on || singW.on) return false;
   const title = !$("titleScreen").classList.contains("gone");
-  return title || (state.mode === "train" && !ex && !state.playing);
+  return title || (R.on && !state.playing) || (state.mode === "train" && !ex && !state.playing);
 }
 function musicTick() {
   const want = music.on && ctx && ctx.state === "running" && inMenus();
@@ -6632,6 +6667,21 @@ function rpgAct(e) {
         ["doc", "Chaque note juste, c'est un coup pour lui. Chaque fausse note, il te la renvoie. 70 % et il est au tapis."], ["r0", "Wub. Prépare-toi à pleurer en fa dièse."]], () => rpgExercise("exam"));
   }
 }
+async function micTrouble() {
+  const list = await micDevices();
+  const lines = [["doc", "Je ne t'entends pas !", "worried"], ["doc", micErr || "Le micro n'a pas pu démarrer."]];
+  if (list.length > 1) lines.push({ choice: [["Choisir un autre micro", () => { vnEnd(); openMicPicker(); }, "primary"], ["Plus tard", () => vnEnd()]] });
+  vnPlay(lines, null);
+}
+async function openMicPicker() {
+  const list = await micDevices(), cur = store.get("drm.micId") || "";
+  openPanel(`<div class="rp-head"><b>Le micro</b><button type="button" class="pill" data-close>Fermer</button></div>
+    <p class="sub">${mic ? "Le micro marche. Tu peux en choisir un autre, par exemple celui du casque." : esc(micErr || "Choisis le micro à utiliser.")}</p>
+    <div class="rp-menu">${list.length ? list.map((d, i) => `<button type="button" data-mic="${esc(d.deviceId)}"><b>${esc(d.label || `Micro ${i + 1}`)}${d.deviceId === cur || (!cur && d.deviceId === "default") ? " ✓" : ""}</b><small>${d.label ? "" : "Le nom apparaît une fois le micro autorisé"}</small></button>`).join("")
+      : `<p class="sub">Aucun micro visible. ${esc(isWin ? "Sur Windows, vérifie Paramètres › Confidentialité et sécurité › Microphone." : "Branche le casque puis réessaie.")}</p>`}
+      <button type="button" data-mic-retry><b>Réessayer le micro</b><small>Après avoir changé un réglage</small></button></div>
+    <p class="sub" id="micTestOut"></p>`);
+}
 function docTalk() {
   const v = songBits();
   const intro = [["doc", "Hé, toi ! Oui, toi, avec ton walkman. Bienvenue à Synthville. Moi c'est Doc Vinyle, ancien ingé son du Néon Club."],
@@ -6669,7 +6719,7 @@ const RPG_EX = {
 };
 async function rpgExercise(kind) {
   const m = await ensureMic();
-  if (!m) { vnPlay([["doc", "Je ne t'entends pas ! Autorise le micro dans ton navigateur.", "worried"]], null); return; }
+  if (!m) { micTrouble(); return; }
   closeRpg();
   const X = RPG_EX[kind];
   storyRun = { id: "rpg:" + kind, title: X.title, act: X.act, rpg: true };
@@ -6769,7 +6819,7 @@ function keyboardSvg(targets) {
 }
 async function singChallenge(o, done) {
   const m = await ensureMic();
-  if (!m) { vnPlay([["doc", "Je ne t'entends pas ! Autorise le micro dans ton navigateur.", "worried"]], null); return; }
+  if (!m) { micTrouble(); return; }
   Object.assign(singW, { on: true, o, done, i: 0, held: 0, trail: [], phase: "lesson", cents: [], singFor: 0, best: null });
   const el = $("singW"); el.hidden = false;
   el.querySelector(".sw-title").textContent = o.title;
@@ -6915,15 +6965,26 @@ function openRpgMenu() {
       <button type="button" data-m="sing"><b>Chanter tout le morceau</b><small>Le live, ta bande dévore</small></button>
       <button type="button" data-m="box"><b>Juke-box</b><small>${prof.tokens} jetons · des cassettes à ouvrir</small></button>
       <button type="button" data-m="avatar"><b>Changer de look</b><small>Coupe, couleurs, blouson</small></button>
+      <button type="button" data-m="mic"><b>Le micro</b><small>${mic ? "Branché" : "Choisir le micro du casque, régler un souci"}</small></button>
       <button type="button" data-m="account"><b>Mon compte</b><small>${cloud.user ? "Connecté · partie sauvegardée" : "Se connecter pour sauvegarder"}</small></button>
       <button type="button" data-m="title"><b>Écran titre</b><small>Musique, intro</small></button>
     </div>`);
 }
-function rpgPanelClick(e) {
+async function rpgPanelClick(e) {
   if (e.target.closest("[data-close]")) { $("rpgPanel").hidden = true; return; }
+  const mc = e.target.closest("[data-mic], [data-mic-retry]");
+  if (mc) {
+    const out = $("micTestOut"); if (out) out.textContent = "Connexion au micro…";
+    const ok = mc.hasAttribute("data-mic-retry") ? (mic = null, micState = "idle", await ensureMic()) : await pickMic(mc.dataset.mic);
+    if (ok) { openMicPicker(); setTimeout(() => { const o2 = $("micTestOut"); if (o2) o2.textContent = "✓ Le micro marche. Tu peux fermer."; }, 50); }
+    else if ($("micTestOut")) $("micTestOut").textContent = micErr;
+    return;
+  }
   const l = e.target.closest("[data-lead]"); if (l) { zoo.active = l.dataset.lead; saveZoo(); openBand(); rpgHud(); return; }
   const mm = e.target.closest("[data-m]"); if (!mm) return;
-  const w = mm.dataset.m; $("rpgPanel").hidden = true;
+  const w = mm.dataset.m;
+  if (w === "mic") { openMicPicker(); return; }
+  $("rpgPanel").hidden = true;
   if (w === "avatar") openCreator(() => { $("rpg").hidden = false; });
   else if (w === "account") openAccount();
   else if (w === "title") openTitle();
