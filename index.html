@@ -1653,7 +1653,9 @@ function micErrorText(e) {
   if (n === "NotFoundError" || n === "OverconstrainedError") return isWin
     ? "Windows ne trouve aucun micro. Ouvre Paramètres › Confidentialité et sécurité › Microphone : active « Accès au microphone » et « Autoriser les applications de bureau à accéder au micro ». Puis dans Paramètres › Son › Entrée, choisis le micro du casque."
     : "Aucun micro trouvé. Branche le casque, vérifie qu'il est choisi comme entrée dans les réglages du son, puis réessaie.";
-  if (n === "NotReadableError" || n === "AbortError") return "Le micro est déjà utilisé par une autre application (Teams, Discord, Zoom…). Ferme-la, puis réessaie." + (isWin ? " Sur Windows, un casque Bluetooth doit aussi être en mode « Mains libres » pour que son micro marche." : "");
+  if (n === "NotReadableError" || n === "AbortError") return isWin
+    ? "Windows bloque l'accès au micro. Vérifie dans l'ordre : 1. Paramètres › Confidentialité et sécurité › Microphone : « Autoriser les applications de bureau » activé. 2. Ferme Discord, Teams ou Zoom. 3. Panneau de configuration › Son › Enregistrement › ton casque › Propriétés › Avancé : décoche « Autoriser les applications à prendre le contrôle exclusif ». 4. Un casque Bluetooth : son profil « Mains libres » doit être activé."
+    : "Le micro est déjà utilisé par une autre application (Teams, Discord, Zoom…). Ferme-la, puis réessaie.";
   return "Le micro n'a pas pu démarrer. Vérifie qu'il est branché et autorisé, puis réessaie.";
 }
 async function openMicStream() {
@@ -1669,6 +1671,13 @@ async function openMicStream() {
     catch (e) { last = e; if (e?.name === "NotAllowedError" || e?.name === "SecurityError") break; }
     if (id) { try { return await navigator.mediaDevices.getUserMedia({ audio: base }); } catch (e) { last = e; } }
   }
+  if (last?.name !== "NotAllowedError") {
+    const devs = (await micDevices()).filter(d => d.deviceId && d.deviceId !== id);
+    for (const d of devs) {
+      try { const st = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: d.deviceId } } }); store.set("drm.micId", d.deviceId); return st; }
+      catch (e) { last = e; }
+    }
+  }
   throw last;
 }
 async function ensureMic() {
@@ -1683,7 +1692,7 @@ async function ensureMic() {
     mic.stream = stream;
     $("micLevel").hidden = false;
     micState = "on"; micErr = "";
-  } catch (e) { micState = e?.name === "NotAllowedError" ? "denied" : "error"; micErr = micErrorText(e); showMicToast(); }
+  } catch (e) { micState = e?.name === "NotAllowedError" ? "denied" : "error"; micErr = micErrorText(e) + ` (${e?.name || "erreur"}${e?.message ? " : " + e.message : ""})`; showMicToast(); }
   updateButtons();
   return mic;
 }
